@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import time
 from typing import Any, Dict, List, Optional
 
 from google import genai
@@ -8,6 +9,7 @@ from google.genai import types
 
 # Global cache: exact English rule text -> compiled {"when", "then", "stop"}
 _RULE_CACHE: Dict[str, Dict[str, Any]] = {}
+_CLIENT: Optional[genai.Client] = None
 
 VALID_DECISIONS = {"APPROVE", "HOLD", "DECLINE"}
 VALID_REASONS = {
@@ -35,7 +37,7 @@ SYSTEM_PROMPT = """You are an exact compiler that translates English banking fra
 Every English rule has ONE exact meaning. Follow all conventions strictly.
 
 OUTPUT FORMAT:
-Return ONLY a valid JSON object:
+Always return ONLY a valid JSON object with a "compiled" array (even if there is only 1 rule):
 {
   "compiled": [
     {
@@ -149,26 +151,29 @@ EXACT KEYWORD TABLE (use ONLY these keywords when matched):
 CRITICAL DISTINCTIONS:
 - Pay close attention to whether the current event is included or excluded (e.g. f.payers_60m excludes current vs f.senders_to_cp_60m includes current; f.out_sum_30m excludes current vs f.out_sum_30m_inc includes current; f.cash_count_60m is same customer vs f.cashouts_10m is same account).
 - Notice "it's a transfer to a payee they have never paid before" compiles ONLY to {"fact": "counterparty.is_new", "op": "eq", "value": true} (do NOT add an extra event.type == TRANSFER leaf unless the text separately states "the event is a transfer").
-- If a rule intentionally mentions a fact, score, or time window NOT in the table above (e.g. "risk score", or "outgoing payments in 5 minutes"), emit `"fact": "unknown.<short_name>"` — NEVER map it to a different window or closest keyword!
+- If a rule intentionally mentions a fact, score, or time window NOT in the table above (e.g. "risk score", or "outgoing payments in 5 minutes"), emit "fact": "unknown.<short_name>" — NEVER map it to a different window or closest keyword!
 
 EXAMPLE:
-Input rule R-ATO-02:
-"If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."
-Compiled:
+Input: [{"id": "R-ATO-02", "text": "If the customer's SIM was swapped 60 minutes ago or less, and it's a transfer to a payee they have never paid before, and on top of both of those either the amount is 50000 Taka or more or the account has already sent 1 or more outgoing payments (transfers, MFS cash-outs, card payments or bill payments) in the 10 minutes before this one, then decline it as an account takeover, freeze the account, and don't check any further rules."}]
+Output:
 {
-  "id": "R-ATO-02",
-  "when": {
-    "all": [
-      {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
-      {"fact": "counterparty.is_new", "op": "eq", "value": true},
-      {"any": [
-        {"fact": "event.amount", "op": "gte", "value": 50000},
-        {"fact": "f.out_count_10m", "op": "gte", "value": 1}
-      ]}
-    ]
-  },
-  "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": true},
-  "stop": true
+  "compiled": [
+    {
+      "id": "R-ATO-02",
+      "when": {
+        "all": [
+          {"fact": "f.mins_since_sim_swap", "op": "lte", "value": 60},
+          {"fact": "counterparty.is_new", "op": "eq", "value": true},
+          {"any": [
+            {"fact": "event.amount", "op": "gte", "value": 50000},
+            {"fact": "f.out_count_10m", "op": "gte", "value": 1}
+          ]}
+        ]
+      },
+      "then": {"decision": "DECLINE", "reason": "ACCOUNT_TAKEOVER", "freeze": true},
+      "stop": true
+    }
+  ]
 }
 """
 
@@ -211,10 +216,29 @@ def _validate_compiled_entry(entry: Any) -> Optional[Dict[str, Any]]:
 
 
 def _get_client() -> genai.Client:
-    api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
-    if not api_key:
-        raise RuntimeError("Missing GEMINI_API_KEY environment variable")
-    return genai.Client(api_key=api_key)
+    global _CLIENT
+    if _CLIENT is None:
+        api_key = os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY")
+        if not api_key:
+            raise RuntimeError("Missing GEMINI_API_KEY environment variable")
+        _CLIENT = genai.Client(api_key=api_key)
+    return _CLIENT
+
+
+def _extract_items(parsed: Any, expected_rules: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("compiled"), list):
+            return parsed["compiled"]
+        if isinstance(parsed.get("rules"), list):
+            return parsed["rules"]
+        # Handle single rule returned as a top-level object
+        if "when" in parsed and "then" in parsed:
+            if "id" not in parsed and len(expected_rules) == 1:
+                parsed["id"] = expected_rules[0]["id"]
+            return [parsed]
+    raise ValueError(f"Unexpected JSON shape: {str(parsed)[:200]}")
 
 
 def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -> Dict[str, Dict[str, Any]]:
@@ -231,7 +255,6 @@ def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -
         config=types.GenerateContentConfig(
             system_instruction=SYSTEM_PROMPT,
             response_mime_type="application/json",
-            temperature=0.0,
         ),
     )
 
@@ -240,17 +263,20 @@ def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -
         raw_text = raw_text.split("\n", 1)[-1].rsplit("```", 1)[0].strip()
 
     parsed = json.loads(raw_text)
-    items = parsed.get("compiled") if isinstance(parsed, dict) else parsed
-    if not isinstance(items, list):
-        raise ValueError(f"Expected list under 'compiled', got: {raw_text[:200]}")
+    items = _extract_items(parsed, rules_to_compile)
 
     result_by_id: Dict[str, Dict[str, Any]] = {}
-    for item in items:
-        if not isinstance(item, dict) or "id" not in item:
+    for idx, item in enumerate(items):
+        if not isinstance(item, dict):
+            continue
+        rid = item.get("id")
+        if rid is None and len(items) == len(rules_to_compile):
+            rid = rules_to_compile[idx]["id"]
+        if not isinstance(rid, str):
             continue
         validated = _validate_compiled_entry(item)
         if validated is not None:
-            result_by_id[item["id"]] = validated
+            result_by_id[rid] = validated
 
     if len(result_by_id) != len(rules_to_compile):
         raise ValueError(
@@ -278,48 +304,23 @@ async def compile_ruleset(raw_ruleset: Dict[str, Any]) -> Dict[str, Any]:
     if uncached:
         primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         models = []
-        for m in (primary, "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen"):
+        for m in (primary, "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"):
             if m and m not in models:
                 models.append(m)
 
+        deadline = time.monotonic() + 7.0
         last_err: Optional[Exception] = None
         compiled_map: Optional[Dict[str, Dict[str, Any]]] = None
 
         for idx, model_name in enumerate(models):
-            timeout_s = 4.5 if idx == 0 else 2.5
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.5:
+                break
+            timeout_s = min(remaining, 4.5 if idx == 0 else 2.5)
             try:
                 compiled_map = await asyncio.wait_for(
                     asyncio.to_thread(_call_gemini_sync, uncached, model_name),
                     timeout=timeout_s,
                 )
                 break
-            except Exception as exc:
-                print(f"[compiler] model={model_name} failed: {exc}", flush=True)
-                last_err = exc
-
-        if compiled_map is None:
-            raise RuntimeError(f"Rule compilation failed: {last_err}")
-
-        for r in uncached:
-            _RULE_CACHE[r["text"]] = compiled_map[r["id"]]
-
-    for r in rules:
-        if not r.get("enabled", True):
-            continue
-        c = _RULE_CACHE[r["text"]]
-        compiled_rules.append(
-            {
-                "id": r["id"],
-                "priority": r["priority"],
-                "enabled": True,
-                "when": c["when"],
-                "then": c["then"],
-                "stop": c["stop"],
-            }
-        )
-
-    return {
-        "version": raw_ruleset.get("version", ""),
-        "default": raw_ruleset.get("default", {"decision": "APPROVE", "reason": "NONE"}),
-        "compiled_rules": compiled_rules,
-    }
+            except Exception
