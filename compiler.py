@@ -198,12 +198,11 @@ def _validate_compiled_entry(entry: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(then, dict) or not isinstance(stop, bool):
         return None
     decision = then.get("decision")
-    reason = then.get("reason", "NONE")
-    freeze = then.get("freeze", False)
-    if decision not in VALID_DECISIONS or reason not in VALID_REASONS or not isinstance(freeze, bool):
+    reason = then.get("reason") or "NONE"
+    raw_freeze = then.get("freeze", False)
+    if decision not in VALID_DECISIONS or reason not in VALID_REASONS:
         return None
-    if decision != "DECLINE":
-        freeze = False
+    freeze = bool(raw_freeze) if decision == "DECLINE" else False
     return {
         "when": when,
         "then": {"decision": decision, "reason": reason, "freeze": freeze},
@@ -226,18 +225,14 @@ def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -
     )
     prompt = f"Compile these rules into JSON:\n{user_payload}"
 
-    config_kwargs: Dict[str, Any] = {
-        "system_instruction": SYSTEM_PROMPT,
-        "response_mime_type": "application/json",
-        "temperature": 0.0,
-    }
-    if "2.5-flash" in model_name and "lite" not in model_name:
-        config_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=512)
-
     resp = client.models.generate_content(
         model=model_name,
         contents=prompt,
-        config=types.GenerateContentConfig(**config_kwargs),
+        config=types.GenerateContentConfig(
+            system_instruction=SYSTEM_PROMPT,
+            response_mime_type="application/json",
+            temperature=0.0,
+        ),
     )
 
     raw_text = (resp.text or "").strip()
@@ -247,7 +242,7 @@ def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -
     parsed = json.loads(raw_text)
     items = parsed.get("compiled") if isinstance(parsed, dict) else parsed
     if not isinstance(items, list):
-        raise ValueError("Expected list under 'compiled'")
+        raise ValueError(f"Expected list under 'compiled', got: {raw_text[:200]}")
 
     result_by_id: Dict[str, Dict[str, Any]] = {}
     for item in items:
@@ -259,7 +254,7 @@ def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -
 
     if len(result_by_id) != len(rules_to_compile):
         raise ValueError(
-            f"Compiled {len(result_by_id)} of {len(rules_to_compile)} rules"
+            f"Compiled {len(result_by_id)} of {len(rules_to_compile)} rules; raw={raw_text[:300]}"
         )
     return result_by_id
 
@@ -281,9 +276,9 @@ async def compile_ruleset(raw_ruleset: Dict[str, Any]) -> Dict[str, Any]:
             uncached.append(r)
 
     if uncached:
-        primary = os.environ.get("GEMINI_MODEL", "gemini-2.5-flash")
+        primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
         models = []
-        for m in (primary, "gemini-2.5-flash-lite", "gemini-2.0-flash"):
+        for m in (primary, "gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-4-hydrogen"):
             if m and m not in models:
                 models.append(m)
 
@@ -291,7 +286,7 @@ async def compile_ruleset(raw_ruleset: Dict[str, Any]) -> Dict[str, Any]:
         compiled_map: Optional[Dict[str, Dict[str, Any]]] = None
 
         for idx, model_name in enumerate(models):
-            timeout_s = 5.5 if idx == 0 else 2.0
+            timeout_s = 4.5 if idx == 0 else 2.5
             try:
                 compiled_map = await asyncio.wait_for(
                     asyncio.to_thread(_call_gemini_sync, uncached, model_name),
@@ -299,6 +294,7 @@ async def compile_ruleset(raw_ruleset: Dict[str, Any]) -> Dict[str, Any]:
                 )
                 break
             except Exception as exc:
+                print(f"[compiler] model={model_name} failed: {exc}", flush=True)
                 last_err = exc
 
         if compiled_map is None:
