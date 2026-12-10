@@ -233,7 +233,6 @@ def _extract_items(parsed: Any, expected_rules: List[Dict[str, Any]]) -> List[Di
             return parsed["compiled"]
         if isinstance(parsed.get("rules"), list):
             return parsed["rules"]
-        # Handle single rule returned as a top-level object
         if "when" in parsed and "then" in parsed:
             if "id" not in parsed and len(expected_rules) == 1:
                 parsed["id"] = expected_rules[0]["id"]
@@ -285,9 +284,86 @@ def _call_gemini_sync(rules_to_compile: List[Dict[str, Any]], model_name: str) -
     return result_by_id
 
 
+async def _compile_with_hedging(uncached: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
+    deadline = time.monotonic() + 7.2
+    primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
+
+    seen = set()
+    w1 = [m for m in (primary, "gemini-3.1-flash-lite") if m and not (m in seen or seen.add(m))]
+    w2 = [m for m in ("gemini-3.8-flash", "gemini-4-hydrogen") if m not in seen]
+
+    pending: Dict[asyncio.Task, str] = {}
+    last_err: Optional[Exception] = None
+
+    def launch(model_name: str) -> None:
+        t = asyncio.create_task(asyncio.to_thread(_call_gemini_sync, uncached, model_name))
+        pending[t] = model_name
+
+    def cancel_all() -> None:
+        for t in list(pending.keys()):
+            if not t.done():
+                t.cancel()
+
+    try:
+        for m in w1:
+            launch(m)
+
+        wave2_launched = False
+        retry_launched = False
+        hedge_at = time.monotonic() + 1.5
+
+        while True:
+            now = time.monotonic()
+            remaining = deadline - now
+            if remaining <= 0.15:
+                break
+
+            if not pending:
+                if not wave2_launched and w2:
+                    wave2_launched = True
+                    for m in w2:
+                        launch(m)
+                    continue
+                if not retry_launched and remaining > 1.5:
+                    retry_launched = True
+                    await asyncio.sleep(min(0.4, remaining - 1.0))
+                    for m in w1:
+                        launch(m)
+                    continue
+                break
+
+            wait_timeout = remaining
+            if not wave2_launched and w2:
+                until_hedge = hedge_at - now
+                if until_hedge <= 0:
+                    wave2_launched = True
+                    for m in w2:
+                        launch(m)
+                    continue
+                wait_timeout = min(wait_timeout, until_hedge)
+
+            done, _ = await asyncio.wait(
+                pending.keys(),
+                timeout=wait_timeout,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+
+            for task in done:
+                model_name = pending.pop(task)
+                try:
+                    return task.result()
+                except Exception as exc:
+                    print(f"[compiler] model={model_name} failed: {repr(exc)}", flush=True)
+                    last_err = exc
+
+        raise RuntimeError(f"Rule compilation failed: {repr(last_err)}")
+    finally:
+        cancel_all()
+
+
 async def compile_ruleset(raw_ruleset: Dict[str, Any]) -> Dict[str, Any]:
     """
-    Compiles all enabled rules in raw_ruleset, using cache and Gemini API.
+    Compiles all enabled rules in raw_ruleset, using cache and hedged Gemini API calls.
     Raises ValueError/RuntimeError if compilation fails (caller returns 422).
     """
     rules = raw_ruleset.get("rules", [])
@@ -302,25 +378,27 @@ async def compile_ruleset(raw_ruleset: Dict[str, Any]) -> Dict[str, Any]:
             uncached.append(r)
 
     if uncached:
-        primary = os.environ.get("GEMINI_MODEL", "gemini-3.5-flash-lite")
-        models = []
-        for m in (primary, "gemini-3.1-flash-lite", "gemini-3.6-flash", "gemini-3.8-flash"):
-            if m and m not in models:
-                models.append(m)
+        compiled_map = await _compile_with_hedging(uncached)
+        for r in uncached:
+            _RULE_CACHE[r["text"]] = compiled_map[r["id"]]
 
-        deadline = time.monotonic() + 7.0
-        last_err: Optional[Exception] = None
-        compiled_map: Optional[Dict[str, Dict[str, Any]]] = None
+    for r in rules:
+        if not r.get("enabled", True):
+            continue
+        c = _RULE_CACHE[r["text"]]
+        compiled_rules.append(
+            {
+                "id": r["id"],
+                "priority": r["priority"],
+                "enabled": True,
+                "when": c["when"],
+                "then": c["then"],
+                "stop": c["stop"],
+            }
+        )
 
-        for idx, model_name in enumerate(models):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0.5:
-                break
-            timeout_s = min(remaining, 4.5 if idx == 0 else 2.5)
-            try:
-                compiled_map = await asyncio.wait_for(
-                    asyncio.to_thread(_call_gemini_sync, uncached, model_name),
-                    timeout=timeout_s,
-                )
-                break
-            except Exception
+    return {
+        "version": raw_ruleset.get("version", ""),
+        "default": raw_ruleset.get("default", {"decision": "APPROVE", "reason": "NONE"}),
+        "compiled_rules": compiled_rules,
+    }
