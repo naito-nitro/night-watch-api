@@ -611,16 +611,18 @@ def evaluate_ruleset(
 
     matched_ids = [r["id"] for r in matched_rules]
 
-    # Pick highest-severity decision among matched rules: DECLINE > HOLD > APPROVE
+    # Pick strictest decision among matched rules: DECLINE > HOLD > APPROVE
     best_decision = "APPROVE"
     for r in matched_rules:
         d = r["then"]["decision"]
         if DECISION_SEVERITY.get(d, 0) > DECISION_SEVERITY.get(best_decision, 0):
             best_decision = d
 
-    # Collect unique reason codes in evaluation order (omitting NONE if any real reason exists)
+    # Collect unique reason codes ONLY from matched rules with the winning decision
     reasons: List[str] = []
     for r in matched_rules:
+        if r["then"]["decision"] != best_decision:
+            continue
         rc = r["then"].get("reason", "NONE")
         if rc != "NONE" and rc not in reasons:
             reasons.append(rc)
