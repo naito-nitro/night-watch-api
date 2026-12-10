@@ -26,7 +26,9 @@ ACK_BODY: Dict[str, Any] = {
 
 
 def canonical_payload(event: Dict[str, Any]) -> str:
-    return json.dumps(event, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    # Duplicates have identical payload except received_at may differ
+    cleaned = {k: v for k, v in event.items() if k != "received_at"}
+    return json.dumps(cleaned, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
 
 
 def format_fact_value(val: Any) -> str:
